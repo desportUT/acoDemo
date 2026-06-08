@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ACO — Fourmis &amp; Phéromones</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{
+  background:#181820;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:100vh;
+  font-family:system-ui,-apple-system,sans-serif;
+  color:#c8c5bb;
+  overflow:hidden;
+}
+#wrap{width:min(960px,98vw);}
+#subtitle{
+  text-align:center;font-size:11.5px;color:#666;
+  letter-spacing:.06em;text-transform:uppercase;padding:6px 0 8px;
+}
+canvas{display:block;width:100%;border-radius:10px;}
+#stats{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0 4px;}
+.scard{background:#22222c;border-radius:8px;padding:9px 12px 8px;}
+.sname{font-size:11px;font-weight:600;letter-spacing:.03em;margin-bottom:5px;}
+.strack{height:8px;background:#2e2e3c;border-radius:4px;overflow:hidden;margin-bottom:5px;}
+.sfill{height:100%;border-radius:4px;transition:width .35s ease;}
+.svals{font-size:11.5px;color:#666;}
+.svals b{color:#bbb;}
+#phase{text-align:center;font-size:12px;color:#777;min-height:20px;margin:2px 0;}
+#ctrl{
+  text-align:center;font-size:11px;color:#555;padding-bottom:6px;
+  display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;
+}
+button{
+  background:#2a2a36;border:1px solid #3a3a4a;color:#bbb;
+  border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer;
+  transition:background .15s;
+}
+button:hover{background:#343444;}
+button.on{background:#383850;color:#e0ddd8;border-color:#555;}
+#hint{font-size:10.5px;color:#444;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="subtitle">Optimisation par Colonies de Fourmis — Émergence du chemin optimal</div>
+  <canvas id="cv"></canvas>
+  <div id="stats">
+    <div class="scard">
+      <div class="sname" style="color:#E07040;">▲ Chemin court &mdash; 100 m</div>
+      <div class="strack"><div id="bs" class="sfill" style="background:#E07040;width:50%"></div></div>
+      <div class="svals"><b id="ns">—</b> fourmis &nbsp;·&nbsp; phéromone : <b id="ps">—</b></div>
+    </div>
+    <div class="scard">
+      <div class="sname" style="color:#4A90D8;">▼ Chemin long &mdash; 200 m &nbsp;<span style="font-weight:400;color:#555;">(× 2)</span></div>
+      <div class="strack"><div id="bl" class="sfill" style="background:#4A90D8;width:50%"></div></div>
+      <div class="svals"><b id="nl">—</b> fourmis &nbsp;·&nbsp; phéromone : <b id="pl">—</b></div>
+    </div>
+  </div>
+  <div id="phase"></div>
+  <div id="ctrl">
+    <button onclick="acReset()">↺ Reset</button>
+    <button id="pb" onclick="acToggle()">⏸ Pause</button>
+    <span style="font-size:11px;color:#555;">Vitesse :</span>
+    <button class="on" id="s1" onclick="acSpd(1,this)">× 1</button>
+    <button id="s4" onclick="acSpd(4,this)">× 4</button>
+    <button id="s10" onclick="acSpd(10,this)">× 10</button>
+    <span id="hint">— Espace / R / 1-2-3</span>
+  </div>
+</div>
+
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 960, H = 430;
+cv.width = W; cv.height = H;
+
+/* ─── Geometry ─────────────────────────────────────── */
+const NEST = {x:90,  y:200};
+const FOOD = {x:870, y:200};
+const NR   = 34;          // node radius
+
+// Short path: cubic bezier arc going UP through y≈62
+const SP = {p0:NEST, p1:{x:250,y:62}, p2:{x:710,y:62}, p3:FOOD};
+
+// Long path: U-shape going DOWN to y=385, corner radius CR=32
+// Total visual length ≈ 2 × short path length
+const YBOT = 388, CR = 32;
+const BL = {cx1:90+CR, cy1:YBOT-CR, cx2:870-CR, cy2:YBOT-CR, cr:CR, ybot:YBOT};
+
+/* ─── Path LUTs ─────────────────────────────────────── */
+function buildShortLUT(N=700) {
+  const {p0,p1,p2,p3}=SP;
+  const pts=[{x:p0.x,y:p0.y,cum:0}];
+  let cum=0,prev=p0;
+  for(let i=1;i<=N;i++){
+    const t=i/N,m=1-t;
+    const pt={
+      x:m*m*m*p0.x+3*m*m*t*p1.x+3*m*t*t*p2.x+t*t*t*p3.x,
+      y:m*m*m*p0.y+3*m*m*t*p1.y+3*m*t*t*p2.y+t*t*t*p3.y
+    };
+    cum+=Math.hypot(pt.x-prev.x,pt.y-prev.y);
+    pts.push({x:pt.x,y:pt.y,cum});
+    prev=pt;
+  }
+  const tot=cum; pts.forEach(p=>p.f=p.cum/tot); pts.total=tot;
+  return pts;
+}
+
+function buildLongLUT() {
+  const {cx1,cy1,cx2,cy2,cr,ybot}=BL;
+  const pts=[{x:90,y:200,cum:0}];
+  let cum=0,prev={x:90,y:200};
+  function add(pt){cum+=Math.hypot(pt.x-prev.x,pt.y-prev.y);pts.push({x:pt.x,y:pt.y,cum});prev=pt;}
+
+  // 1. Straight down: (90,200)→(90, ybot-cr)
+  for(let y=201;y<=ybot-cr;y++) add({x:90,y});
+
+  // 2. Corner BL: center(cx1,cy1), arc from π→π/2 anticlockwise (decreasing angle)
+  const Na=40;
+  for(let i=1;i<=Na;i++){
+    const a=Math.PI+(Math.PI/2-Math.PI)*i/Na;
+    add({x:cx1+cr*Math.cos(a), y:cy1+cr*Math.sin(a)});
+  }
+
+  // 3. Straight right: (90+cr, ybot)→(870-cr, ybot)
+  for(let x=Math.round(90+cr)+1;x<=Math.round(870-cr);x++) add({x,y:ybot});
+
+  // 4. Corner BR: center(cx2,cy2), arc from π/2→0 anticlockwise (decreasing angle)
+  for(let i=1;i<=Na;i++){
+    const a=Math.PI/2+(0-Math.PI/2)*i/Na;
+    add({x:cx2+cr*Math.cos(a), y:cy2+cr*Math.sin(a)});
+  }
+
+  // 5. Straight up: (870, ybot-cr)→(870,200)
+  for(let y=Math.round(ybot-cr)-1;y>=200;y--) add({x:870,y});
+
+  const tot=cum; pts.forEach(p=>p.f=p.cum/tot); pts.total=tot;
+  return pts;
+}
+
+const LUT_S = buildShortLUT();
+const LUT_L = buildLongLUT();
+
+function lutPos(f,lut){
+  if(f<=0)return lut[0];
+  if(f>=1)return lut[lut.length-1];
+  let lo=0,hi=lut.length-1;
+  while(lo<hi-1){const m=(lo+hi)>>1; if(lut[m].f<f)lo=m;else hi=m;}
+  if(lut[hi].f===lut[lo].f)return lut[lo];
+  const t=(f-lut[lo].f)/(lut[hi].f-lut[lo].f);
+  return{x:lut[lo].x+t*(lut[hi].x-lut[lo].x), y:lut[lo].y+t*(lut[hi].y-lut[lo].y)};
+}
+
+/* ─── Simulation ────────────────────────────────────── */
+const N_ANTS=30, ALPHA=2.5, EVAP=0.00045, Q=0.55;
+const DT_S=1/300, DT_L=1/600;   // long path takes 2× longer → exact 2:1 ratio
+let phS,phL,ants,frame,running,spd;
+
+function choosePath(){
+  const ps=Math.pow(Math.max(phS,0.01),ALPHA),pl=Math.pow(Math.max(phL,0.01),ALPHA);
+  return Math.random()<ps/(ps+pl)?'S':'L';
+}
+
+function simReset(){
+  phS=1;phL=1;frame=0;
+  ants=Array.from({length:N_ANTS},(_,i)=>({
+    f:Math.random(), dir:Math.random()>.5?1:-1, path:i<N_ANTS/2?'S':'L'
+  }));
+}
+
+function update(){
+  phS=Math.max(0.04,phS*(1-EVAP));
+  phL=Math.max(0.04,phL*(1-EVAP));
+  ants.forEach(a=>{
+    a.f+=a.dir*(a.path==='S'?DT_S:DT_L);
+    if(a.f>=1){a.f=1;a.dir=-1;if(a.path==='S')phS=Math.min(160,phS+Q);else phL=Math.min(160,phL+Q);}
+    else if(a.f<=0){a.f=0;a.dir=1;a.path=choosePath();}
+  });
+  frame++;
+}
+
+/* ─── Drawing ───────────────────────────────────────── */
+const C_S='#E07040', C_L='#4A90D8';
+
+function drawShortPath(lw,alpha){
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(SP.p0.x,SP.p0.y);
+  ctx.bezierCurveTo(SP.p1.x,SP.p1.y,SP.p2.x,SP.p2.y,SP.p3.x,SP.p3.y);
+  ctx.lineWidth=lw; ctx.globalAlpha=alpha; ctx.stroke();
+  ctx.restore();
+}
+
+function drawLongPath(lw,alpha){
+  const {cx1,cy1,cx2,cy2,cr,ybot}=BL;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(90,200);
+  ctx.lineTo(90,ybot-cr);
+  ctx.arc(cx1,cy1,cr,Math.PI,Math.PI/2,true);
+  ctx.lineTo(870-cr,ybot);
+  ctx.arc(cx2,cy2,cr,Math.PI/2,0,true);
+  ctx.lineTo(870,200);
+  ctx.lineWidth=lw; ctx.globalAlpha=alpha; ctx.stroke();
+  ctx.restore();
+}
+
+function drawNode(cx,cy,label,sub,fc,sc){
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx,cy,NR,0,2*Math.PI);
+  ctx.fillStyle=fc; ctx.fill();
+  ctx.strokeStyle=sc; ctx.lineWidth=1.5; ctx.stroke();
+  ctx.fillStyle='#c8c5bb';
+  ctx.font='bold 13px system-ui,sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(label,cx,cy-6);
+  ctx.font='10px system-ui,sans-serif'; ctx.fillStyle='#888';
+  ctx.fillText(sub,cx,cy+8);
+  ctx.restore();
+}
+
+function drawDistLabel(x,y,txt,col){
+  ctx.save();
+  ctx.font='bold 11.5px system-ui,sans-serif';
+  ctx.fillStyle=col; ctx.textAlign='center'; ctx.globalAlpha=.88;
+  ctx.fillText(txt,x,y);
+  ctx.restore();
+}
+
+// Ruler ticks on short path at midpoint
+function drawRuler(lut,txt,col,offsetY){
+  const mid=lutPos(.5,lut);
+  ctx.save();
+  ctx.strokeStyle=col; ctx.lineWidth=1; ctx.globalAlpha=.5;
+  ctx.setLineDash([3,3]);
+  const x1=lutPos(.1,lut).x, x2=lutPos(.9,lut).x;
+  ctx.beginPath(); ctx.moveTo(x1,mid.y+offsetY); ctx.lineTo(x2,mid.y+offsetY); ctx.stroke();
+  // end ticks
+  ctx.setLineDash([]);
+  [-1,1].forEach(side=>{
+    const xp=(side===-1?x1:x2);
+    ctx.beginPath(); ctx.moveTo(xp,mid.y+offsetY-4); ctx.lineTo(xp,mid.y+offsetY+4); ctx.stroke();
+  });
+  ctx.restore();
+  drawDistLabel(mid.x, mid.y+offsetY-10, txt, col);
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle='#181820'; ctx.fillRect(0,0,W,H);
+
+  const refPh=Math.max(phS,phL,4);
+  ctx.lineCap='round'; ctx.lineJoin='round';
+
+  // Background paths (dim gray)
+  ctx.strokeStyle='#282836';
+  drawShortPath(5,1);
+  drawLongPath(5,1);
+
+  // Pheromone layers
+  const ws=3+13*Math.min(phS/refPh,1), as_=.18+.78*Math.min(phS/refPh,1);
+  const wl=3+13*Math.min(phL/refPh,1), al_=.18+.78*Math.min(phL/refPh,1);
+  ctx.strokeStyle=C_S; drawShortPath(ws,as_);
+  ctx.strokeStyle=C_L; drawLongPath(wl,al_);
+
+  // Distance rulers
+  drawRuler(LUT_S,'100 m',C_S,-16);
+  // Long path ruler: bottom segment midpoint
+  const botMid={x:480, y:YBOT};
+  ctx.save();
+  ctx.strokeStyle=C_L; ctx.lineWidth=1; ctx.globalAlpha=.45;
+  ctx.setLineDash([3,3]);
+  ctx.beginPath(); ctx.moveTo(130,YBOT+12); ctx.lineTo(830,YBOT+12); ctx.stroke();
+  ctx.setLineDash([]);
+  [[130,YBOT+12],[830,YBOT+12]].forEach(([x,y])=>{
+    ctx.beginPath(); ctx.moveTo(x,y-4); ctx.lineTo(x,y+4); ctx.stroke();
+  });
+  ctx.restore();
+  drawDistLabel(480,YBOT+26,'200 m  (× 2 plus long)',C_L);
+
+  // Ants
+  ants.forEach(a=>{
+    const lut=a.path==='S'?LUT_S:LUT_L;
+    const pos=lutPos(a.f,lut);
+    const col=a.path==='S'?C_S:C_L;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(pos.x,pos.y,4.8,0,2*Math.PI);
+    ctx.fillStyle=col; ctx.globalAlpha=.92; ctx.fill();
+    ctx.beginPath(); ctx.arc(pos.x,pos.y,1.6,0,2*Math.PI);
+    ctx.fillStyle='rgba(255,255,255,.45)'; ctx.fill();
+    ctx.restore();
+  });
+
+  // Nodes drawn on top
+  drawNode(NEST.x,NEST.y,'Nid','🐜','#23232f','#444');
+  drawNode(FOOD.x,FOOD.y,'Nourr.','🍬','#1e2a18','#3a5030');
+
+  // Path names
+  const smid=lutPos(.5,LUT_S);
+  ctx.save();
+  ctx.font='11px system-ui,sans-serif';
+  ctx.textAlign='center'; ctx.fillStyle=C_S; ctx.globalAlpha=.7;
+  ctx.fillText('chemin court',smid.x,smid.y-28);
+  ctx.fillStyle=C_L;
+  ctx.fillText('chemin long',480,YBOT-14);
+  ctx.restore();
+
+  // HUD stats
+  const nS=ants.filter(a=>a.path==='S').length;
+  const nL=N_ANTS-nS;
+  const tot=phS+phL, fS=tot>0?phS/tot:.5;
+  $t('ns',nS); $t('nl',nL);
+  $t('ps',(Math.round(phS*10)/10).toFixed(1));
+  $t('pl',(Math.round(phL*10)/10).toFixed(1));
+  $w('bs',(fS*100).toFixed(1)+'%');
+  $w('bl',((1-fS)*100).toFixed(1)+'%');
+
+  const ratio=phS/Math.max(phL,.01);
+  let ph;
+  if(frame<240)           ph='Phase 1 — Exploration aléatoire : les fourmis découvrent les deux chemins';
+  else if(ratio<2.5)      ph='Phase 2 — Renforcement : le chemin court accumule des phéromones plus vite (retours 2× plus fréquents)';
+  else if(ratio<12)       ph='Phase 3 — Convergence : la majorité des fourmis adopte le chemin court';
+  else                    ph='Phase 4 — Stabilisation : sélection positive — le chemin optimal s\'est imposé';
+  $t('phase',ph);
+}
+
+function $t(id,v){const e=document.getElementById(id);if(e)e.textContent=v;}
+function $w(id,v){const e=document.getElementById(id);if(e)e.style.width=v;}
+
+/* ─── Loop ──────────────────────────────────────────── */
+running=true; spd=1;
+simReset();
+
+function loop(){
+  if(running)for(let i=0;i<spd;i++)update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+
+/* ─── Controls ──────────────────────────────────────── */
+window.acReset=function(){
+  simReset();
+  document.getElementById('pb').textContent='⏸ Pause';
+  running=true;
+};
+window.acToggle=function(){
+  running=!running;
+  document.getElementById('pb').textContent=running?'⏸ Pause':'▶ Lancer';
+};
+window.acSpd=function(s,btn){
+  spd=s;
+  ['s1','s4','s10'].forEach(id=>{const e=document.getElementById(id);if(e)e.classList.remove('on');});
+  if(btn)btn.classList.add('on');
+};
+
+document.addEventListener('keydown',e=>{
+  if(e.code==='Space'){e.preventDefault();acToggle();}
+  else if(e.code==='KeyR'){acReset();}
+  else if(e.key==='1'){acSpd(1,document.getElementById('s1'));}
+  else if(e.key==='2'){acSpd(4,document.getElementById('s4'));}
+  else if(e.key==='3'){acSpd(10,document.getElementById('s10'));}
+});
+</script>
+</body>
+</html>
